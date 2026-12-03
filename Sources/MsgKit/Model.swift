@@ -80,6 +80,35 @@ public struct MsgOLEObject: Sendable, Hashable {
     }
 }
 
+/// How a message's attachments are read.
+public enum MsgAttachmentLoading: Sendable {
+    /// Every attachment's bytes with the message.
+    case withMessage
+    /// The message's headers, body and attachments' names first; each attachment's bytes left in the file until
+    /// `loaded()` asks for them (`.deferred`). A preview of a 50 MB email then reads kilobytes, not the 50 MB. Items
+    /// attached to the message are read as messages, their own attachments left in the file too. The file is kept
+    /// open (mapped, from a URL) while the message is.
+    case onDemand
+}
+
+/// An attachment's content left in its file till it's wanted (`MsgAttachmentLoading.onDemand`).
+public struct MsgDeferredContent: Sendable {
+    /// Its size in bytes, when known: for a `.msg` exact, for a `.eml` close (worked out from its encoding's length,
+    /// as it isn't decoded till it's loaded).
+    public let size: Int?
+    let reader: @Sendable () -> MsgAttachment.Content
+
+    init(size: Int?, _ reader: @escaping @Sendable () -> MsgAttachment.Content) {
+        self.size = size
+        self.reader = reader
+    }
+
+    /// Reads the content from the file: `.file`, `.ole` or `.none`, never `.deferred`. Each call reads it again. `.none`
+    /// too once what's been read from the file comes to twice its size (many attachments pointed at the same bytes,
+    /// as only a damaged or hostile file has them); the same attachment read again isn't counted again.
+    public func load() -> MsgAttachment.Content { reader() }
+}
+
 /// An attachment of a message.
 public struct MsgAttachment: Sendable {
     public enum Content: Sendable {
@@ -92,6 +121,8 @@ public struct MsgAttachment: Sendable {
         /// Nothing held in the message: an attachment by reference (a link to a file) or one whose bytes are missing
         /// or couldn't be read within the file's bounds.
         case none
+        /// Left in the file, read with `loaded()` (a message read with `MsgAttachmentLoading.onDemand`).
+        case deferred(MsgDeferredContent)
     }
 
     /// The file's name, long form preferred (PR_ATTACH_LONG_FILENAME, then the 8.3 one, then the display name). For an
@@ -122,7 +153,31 @@ public struct MsgAttachment: Sendable {
         self.content = content
     }
 
-    /// The file's bytes, or nil if it's an attached message, an OLE object or absent.
+    /// Whether its content has been read: false only for one left in the file (`.deferred`).
+    public var isLoaded: Bool {
+        if case .deferred = content { return false }
+        return true
+    }
+
+    /// The attachment with its content read, if it was left in the file; as it is otherwise.
+    public func loaded() -> MsgAttachment {
+        guard case .deferred(let deferred) = content else { return self }
+        var copy = self
+        copy.content = deferred.load()
+        return copy
+    }
+
+    /// Its size in bytes: a file's, or what's known of one left in the file. Nil for an attached item or a link.
+    public var size: Int? {
+        switch content {
+        case .file(let data): data.count
+        case .ole(let object): object.file?.data.count
+        case .deferred(let deferred): deferred.size
+        case .message, .none: nil
+        }
+    }
+
+    /// The file's bytes, or nil if it's an attached message, an OLE object, absent or not yet read (`loaded()`).
     public var data: Data? {
         if case .file(let data) = content { return data }
         return nil
@@ -209,7 +264,8 @@ public struct MsgMessage: Sendable {
     public func htmlBodyWithInlineImages() -> String? {
         guard var html = htmlBody else { return nil }
         for attachment in attachments {
-            guard let id = attachment.contentID, let data = attachment.data, html.contains("cid:" + id) else { continue }
+            guard let id = attachment.contentID, html.contains("cid:" + id), let data = attachment.loaded().data
+            else { continue }
             let type = attachment.mimeType ?? MIMEType.guess(attachment.fileName) ?? "application/octet-stream"
             html = html.replacingOccurrences(of: "cid:" + id, with: "data:\(type);base64,\(data.base64EncodedString())")
         }
@@ -225,4 +281,15 @@ public struct MsgMessage: Sendable {
 
     /// The attachments a reader sees: those not inline in the body.
     public var visibleAttachments: [MsgAttachment] { attachments.filter { !$0.isInline } }
+
+    /// The message with every attachment read that was left in the file, its attached items' too.
+    public func loaded() -> MsgMessage {
+        var copy = self
+        copy.attachments = attachments.map { attachment in
+            var attachment = attachment.loaded()
+            if case .message(let inner) = attachment.content { attachment.content = .message(inner.loaded()) }
+            return attachment
+        }
+        return copy
+    }
 }

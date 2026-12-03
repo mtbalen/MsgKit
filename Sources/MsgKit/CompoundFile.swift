@@ -32,12 +32,17 @@ public struct CompoundFile: Sendable {
     static let miniCutoff = 4096
     static let signature: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
 
-    let bytes: [UInt8]
+    /// The file as given: mapped from disk when opened from a URL, and never copied whole. Streams are read from it
+    /// sector by sector when asked for, so a message's large attachments cost nothing until they're wanted.
+    let data: Data
     let sectorSize: Int
     let miniSectorSize: Int
     let fat: [UInt32]
     let miniFAT: [UInt32]
-    let miniStream: [UInt8]
+    /// Where in the file each sector of the mini stream starts (the mini stream itself is left in the file).
+    let miniStreamSectors: [Int]
+    /// The mini stream's size, from the root's entry.
+    let miniStreamSize: Int
     /// Every directory entry, in the order the directory lists them. Entry 0 is the root.
     public let entries: [Entry]
 
@@ -51,17 +56,21 @@ public struct CompoundFile: Sendable {
     }
 
     public init(data: Data) throws {
-        bytes = [UInt8](data)
-        guard bytes.count >= 512, bytes[0..<8].elementsEqual(Self.signature)
+        // A slice of a larger Data (an attachment holding a compound file) is made its own, counted from zero.
+        self.data = data.startIndex == 0 ? data : Data(data)
+        let data = self.data
+        guard data.count >= 512, data.prefix(8).elementsEqual(Self.signature)
         else { throw MsgError.unreadable("not a compound file") }
-        let sectorShift = Int(Self.uint16(bytes, 0x1E)), miniShift = Int(Self.uint16(bytes, 0x20))
+        let header = [UInt8](data.prefix(512))
+        let sectorShift = Int(Self.uint16(header, 0x1E)), miniShift = Int(Self.uint16(header, 0x20))
         // 512-byte sectors (version 3) or 4096 (version 4); mini sectors are 64 bytes in the spec and every file written.
         guard sectorShift == 9 || sectorShift == 12, miniShift == 6
         else { throw MsgError.unreadable("damaged compound file: unknown sector size") }
-        sectorSize = 1 << sectorShift
+        let sectorSize = 1 << sectorShift
+        self.sectorSize = sectorSize
         miniSectorSize = 1 << miniShift
 
-        let sectors = max(bytes.count / sectorSize - 1, 0)   // after the header, which takes a sector's room
+        let sectors = max(data.count / sectorSize - 1, 0)   // after the header, which takes a sector's room
         let perSector = sectorSize / 4
         let fatSectorsNeeded = (sectors + perSector - 1) / perSector
 
@@ -73,26 +82,30 @@ public struct CompoundFile: Sendable {
                   listed.insert(sector).inserted else { return }
             fatSectors.append(sector)
         }
-        for i in 0..<109 { list(Self.uint32(bytes, 0x4C + i * 4)) }
-        var difat = Self.uint32(bytes, 0x44)
+        for i in 0..<109 { list(Self.uint32(header, 0x4C + i * 4)) }
+        var difat = Self.uint32(header, 0x44)
         var visited = Set<UInt32>()
         while difat < Self.firstMarker, fatSectors.count < fatSectorsNeeded, visited.insert(difat).inserted {
             let offset = (Int(difat) + 1) * sectorSize
-            guard offset + sectorSize <= bytes.count else { break }
-            for i in 0..<(perSector - 1) { list(Self.uint32(bytes, offset + i * 4)) }
-            difat = Self.uint32(bytes, offset + (perSector - 1) * 4)
+            guard offset + sectorSize <= data.count else { break }
+            let sector = [UInt8](data[offset..<offset + sectorSize])
+            for i in 0..<(perSector - 1) { list(Self.uint32(sector, i * 4)) }
+            difat = Self.uint32(sector, (perSector - 1) * 4)
         }
         var fat: [UInt32] = []
         fat.reserveCapacity(fatSectors.count * perSector)
         for sector in fatSectors {
             let offset = (Int(sector) + 1) * sectorSize
-            guard offset + sectorSize <= bytes.count else { continue }
-            for i in 0..<perSector { fat.append(Self.uint32(bytes, offset + i * 4)) }
+            guard offset + sectorSize <= data.count else { continue }
+            data[offset..<offset + sectorSize].withUnsafeBytes { raw in
+                for i in 0..<perSector { fat.append(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4,
+                                                                                            as: UInt32.self))) }
+            }
         }
         self.fat = fat
 
-        let directory = Self.chain(bytes, fat: fat, start: Self.uint32(bytes, 0x30), sectorSize: sectorSize,
-                                   limit: Int.max)
+        let directory = [UInt8](Self.chain(data, fat: fat, start: Self.uint32(header, 0x30), sectorSize: sectorSize,
+                                           limit: Int.max))
         var entries: [Entry] = []
         var offset = 0
         while offset + 128 <= directory.count {
@@ -120,11 +133,16 @@ public struct CompoundFile: Sendable {
         guard let root = entries.first, root.kind == .root
         else { throw MsgError.unreadable("damaged compound file: no root") }
         self.entries = entries
-        miniStream = Self.chain(bytes, fat: fat, start: root.start, sectorSize: sectorSize, limit: root.size)
-        let miniFATBytes = Self.chain(bytes, fat: fat, start: Self.uint32(bytes, 0x3C), sectorSize: sectorSize,
-                                      limit: Int.max)
+        miniStreamSectors = Self.chainOffsets(data, fat: fat, start: root.start, sectorSize: sectorSize,
+                                              limit: root.size)
+        miniStreamSize = min(root.size, miniStreamSectors.count * sectorSize)
+        let miniFATBytes = [UInt8](Self.chain(data, fat: fat, start: Self.uint32(header, 0x3C),
+                                              sectorSize: sectorSize, limit: Int.max))
         miniFAT = stride(from: 0, to: miniFATBytes.count - 3, by: 4).map { Self.uint32(miniFATBytes, $0) }
     }
+
+    /// The file's size in bytes.
+    public var size: Int { data.count }
 
     public var root: Entry { entries[0] }
 
@@ -177,40 +195,58 @@ public struct CompoundFile: Sendable {
     /// A stream's bytes: no more than it says it has, nor than the whole file.
     public func read(_ entry: Entry) -> Data {
         guard entry.isStream else { return Data() }
-        let size = min(entry.size, bytes.count)
+        let size = min(entry.size, data.count)
         if entry.size < Self.miniCutoff {
             // Each mini sector at most once, so a chain that loops stops within the mini stream.
-            var out: [UInt8] = []
+            var out = Data(capacity: size)
             var sector = entry.start
             var visited = Set<UInt32>()
             while sector < Self.firstMarker, out.count < size, visited.insert(sector).inserted {
-                let offset = Int(sector) * miniSectorSize
-                guard offset + miniSectorSize <= miniStream.count else { break }
-                out += miniStream[offset..<offset + miniSectorSize]
+                let at = Int(sector) * miniSectorSize
+                guard at + miniSectorSize <= miniStreamSize else { break }
+                let offset = miniStreamSectors[at / sectorSize] + at % sectorSize
+                out.append(data[offset..<offset + min(miniSectorSize, size - out.count)])
                 guard Int(sector) < miniFAT.count else { break }
                 sector = miniFAT[Int(sector)]
             }
-            return Data(out.prefix(size))
+            return out
         }
-        return Data(Self.chain(bytes, fat: fat, start: entry.start, sectorSize: sectorSize, limit: size))
+        return Self.chain(data, fat: fat, start: entry.start, sectorSize: sectorSize, limit: size)
     }
 
-    /// The bytes of a chain of sectors from `start`, cut at `limit`. Never more steps than the file has sectors, so a
-    /// chain that loops gives at most the file's size.
-    static func chain(_ bytes: [UInt8], fat: [UInt32], start: UInt32, sectorSize: Int, limit: Int) -> [UInt8] {
-        var out: [UInt8] = []
+    /// Where in the file each sector of a chain from `start` begins, enough for `limit` bytes. Never more steps than the
+    /// file has sectors, so a chain that loops gives at most the file's size.
+    static func chainOffsets(_ data: Data, fat: [UInt32], start: UInt32, sectorSize: Int, limit: Int) -> [Int] {
+        var out: [Int] = []
         var sector = start
         var steps = 0
-        let sectors = bytes.count / sectorSize
-        while sector < firstMarker, out.count < limit, steps < sectors {
+        let sectors = data.count / sectorSize
+        while sector < firstMarker, limit == Int.max || out.count * sectorSize < limit, steps < sectors {
             let offset = (Int(sector) + 1) * sectorSize
-            guard offset + sectorSize <= bytes.count else { break }
-            out += bytes[offset..<offset + sectorSize]
+            guard offset + sectorSize <= data.count else { break }
+            out.append(offset)
             guard Int(sector) < fat.count else { break }
             sector = fat[Int(sector)]
             steps += 1
         }
-        return limit == Int.max ? out : Array(out.prefix(limit))
+        return out
+    }
+
+    /// The bytes of a chain of sectors from `start`, cut at `limit`: copied once, a run of neighbouring sectors (as
+    /// most files have them) at a time.
+    static func chain(_ data: Data, fat: [UInt32], start: UInt32, sectorSize: Int, limit: Int) -> Data {
+        let offsets = chainOffsets(data, fat: fat, start: start, sectorSize: sectorSize, limit: limit)
+        let total = min(offsets.count * sectorSize, limit)
+        var out = Data(capacity: total)
+        var index = 0
+        while index < offsets.count, out.count < total {
+            var end = index + 1
+            while end < offsets.count, offsets[end] == offsets[end - 1] + sectorSize { end += 1 }
+            let from = offsets[index], length = min((end - index) * sectorSize, total - out.count)
+            out.append(data[from..<from + length])
+            index = end
+        }
+        return out
     }
 
     static func uint16(_ bytes: [UInt8], _ offset: Int) -> UInt16 {

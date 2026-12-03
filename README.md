@@ -26,6 +26,9 @@ too), compressed RTF, MIME, attached messages and OLE objects. DocxKit's sibling
   inline images in as `data:` URLs, for showing a message in a web view on its own.
 - **Exports** a message as a standard `.eml` (`message.emlData()`): text and HTML as alternatives, inline images beside
   the HTML, attachments after, attached messages as `message/rfc822`.
+- **Reads only what's wanted.** The file is mapped, not copied, and with `attachments: .onDemand` a message's
+  headers, body and attachments' names and sizes are read first, each attachment's bytes only when `loaded()` asks
+  for them: a preview of a 50 MB email reads kilobytes. Read whole, a stream is copied once, not three times.
 - **Opens compound files** in general (`CompoundFile`): streams by path, so old `.doc`, `.xls` and `.ppt` files can be
   looked inside too.
 
@@ -65,6 +68,13 @@ if let meeting = message.appointment {
 }
 
 let winmail = try TnefReader.read(winmailURL)
+
+// A preview: headers and body now, attachments when they're opened.
+let preview = try MailReader.read(url, attachments: .onDemand)
+for attachment in preview.visibleAttachments {
+    print(attachment.fileName ?? "?", attachment.size ?? 0, "bytes")   // nothing read yet
+}
+let first = preview.visibleAttachments.first?.loaded()   // its bytes read now: .file, .ole or .none
 ```
 
 A file that isn't a message, or is too damaged to read, throws `MsgError.unreadable` with the reason in plain words.
@@ -72,11 +82,12 @@ A file that isn't a message, or is too damaged to read, throws `MsgError.unreada
 ## Safety
 
 A `.msg` comes from anywhere, so the compound file is read with care. Every chain of sectors stops within the sectors
-the file has, every tree is walked once without recursion, and each entry belongs to one storage, so a file whose
-chains loop or whose storages share their trees is read in proportion to its size. All that's read from one file is
-held to twice its size, attachments to 1,000, and items attached to items to 10 levels. TNEF lengths and counts are
-checked against what's left, MIME nesting stops at 12 levels, and RTF is tokenized without recursion. Links in RTF
-become links only for web and mail addresses. The tests include files of each kind damaged at random.
+the file has, every tree is walked once without recursion, and each entry belongs to one storage, so a file whose chains
+loop or whose storages share their trees is read in proportion to its size. All that's read from one file is held to
+twice its size (an attachment left in the file and read later, the same on its own), attachments to 1,000, and
+items attached to items to 10 levels. TNEF lengths and counts are checked against what's left, MIME nesting stops at 12
+levels, and RTF is tokenized without recursion. Links in RTF become links only for web and mail addresses. The tests
+include files of each kind damaged at random.
 
 ## Not yet
 

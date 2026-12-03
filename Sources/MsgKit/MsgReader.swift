@@ -8,17 +8,19 @@ public enum MsgReader {
     /// Items attached to items are read this many levels deep.
     public static let maxDepth = 10
 
-    public static func read(_ url: URL) throws -> MsgMessage {
-        try read(try Data(contentsOf: url, options: .mappedIfSafe))
+    /// The message in the file. With `.onDemand`, attachments' bytes are left in the file (mapped, not read) till
+    /// they're asked for.
+    public static func read(_ url: URL, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
+        try read(try Data(contentsOf: url, options: .mappedIfSafe), attachments: attachments)
     }
 
-    public static func read(_ data: Data) throws -> MsgMessage {
-        try read(try CompoundFile(data: data))
+    public static func read(_ data: Data, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
+        try read(try CompoundFile(data: data), attachments: attachments)
     }
 
     /// The message in a compound file already opened. Throws if the file isn't an Outlook message (a `.doc`, say).
-    public static func read(_ file: CompoundFile) throws -> MsgMessage {
-        let reading = Reading(file)
+    public static func read(_ file: CompoundFile, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
+        let reading = Reading(file, onDemand: attachments == .onDemand)
         guard reading.file.children(of: file.root).contains(where: { $0.isStream && $0.name == propertiesStream })
         else { throw MsgError.unreadable("a compound file, but not an Outlook message") }
         return message(in: reading, storage: 0, headerSize: 32, depth: 0, codepage: nil, names: nil)
@@ -27,29 +29,52 @@ public enum MsgReader {
     static let propertiesStream = "__properties_version1.0"
     static let embeddedObject = String(format: "__substg1.0_%04X%04X", PropID.attachData, PropType.object)
 
+    /// What may be read from one file: twice its size (its streams, each in sectors of their own, come to less). Shared
+    /// by the message's reading and every attachment loaded from it later, so many streams pointed at the same sectors
+    /// can't be read over and over, whenever they're asked for. A stream is counted once: one attachment opened again
+    /// costs nothing more.
+    final class Budget: @unchecked Sendable {
+        private let lock = NSLock()
+        private var left: Int
+        private var counted = Set<Int>()
+
+        init(_ bytes: Int) { left = bytes }
+
+        /// Whether the stream may be read: already counted, or `size` is left (and is taken).
+        func take(_ entry: CompoundFile.Entry, size: Int) -> Bool {
+            lock.withLock {
+                if counted.contains(entry.index) { return true }
+                guard size <= left else { return false }
+                left -= size
+                counted.insert(entry.index)
+                return true
+            }
+        }
+    }
+
     /// One file's reading, shared by the items attached to it. A damaged or hostile file can point many storages at the
     /// same entries, or many streams at the same sectors: each entry is listed once in the whole file, and all that's
-    /// read from it is held to twice its size (its streams, each in sectors of their own, come to less), so the work
-    /// stays in proportion to the file however its parts are shared.
+    /// read from it is held to its budget, so the work stays in proportion to the file however its parts are shared.
     final class Reading {
         let file: CompoundFile
         var listed = Set<UInt32>()
-        var bytesLeft: Int
+        let budget: Budget
         var attachments = 0
+        /// Whether attachments' bytes are left in the file (`MsgAttachmentLoading.onDemand`).
+        let onDemand: Bool
 
-        init(_ file: CompoundFile) {
+        init(_ file: CompoundFile, onDemand: Bool = false, budget: Budget? = nil) {
             self.file = file
-            bytesLeft = file.bytes.count * 2
+            self.onDemand = onDemand
+            self.budget = budget ?? Budget(file.size * 2)
         }
 
         func children(of storage: Int) -> [CompoundFile.Entry] { file.children(of: storage, listed: &listed) }
 
         /// A stream's bytes, or nil once they'd come to more than is left: a stream is read whole or not at all.
         func read(_ entry: CompoundFile.Entry) -> Data? {
-            guard entry.isStream, min(entry.size, file.bytes.count) <= bytesLeft else { return nil }
-            let data = file.read(entry)
-            bytesLeft -= data.count
-            return data
+            guard entry.isStream, budget.take(entry, size: min(entry.size, file.size)) else { return nil }
+            return file.read(entry)
         }
 
         /// The properties of the object in a storage whose entries are `children`: fixed ones from its property stream
@@ -187,23 +212,39 @@ public enum MsgReader {
             let attachment = reading.properties(children, headerSize: 8, codepage: properties.codepage)
             let method = attachment.int(PropID.attachMethod)
             var content = MsgAttachment.Content.none
+            let file = reading.file, budget = reading.budget
             if let object = children.first(where: { $0.isStorage && $0.name.uppercased() == embeddedObject.uppercased() }) {
-                if method == 6 {
+                if method == 6, reading.onDemand {
+                    // Read when asked for, within what's left of the file's budget.
+                    content = .deferred(MsgDeferredContent(size: attachment.int(PropID.attachSize)) {
+                        .ole(oleObject(in: Reading(file, budget: budget), storage: object))
+                    })
+                } else if method == 6 {
                     content = .ole(oleObject(in: reading, storage: object))
                 } else if depth < maxDepth {
                     content = .message(message(in: reading, storage: object.index, headerSize: 24, depth: depth + 1,
                                                 codepage: properties.codepage, names: names))
                 }
+            } else if reading.onDemand, let stream = children.first(where: { $0.isStream && $0.name.uppercased()
+                        == String(format: "__SUBSTG1.0_%04X%04X", PropID.attachData, PropType.binary) }) {
+                content = .deferred(MsgDeferredContent(size: min(stream.size, file.size)) {
+                    guard budget.take(stream, size: min(stream.size, file.size)) else { return .none }
+                    return fileContent(file.read(stream), method: method)
+                })
             } else if let data = attachment.binary(PropID.attachData) {
-                if method == 6, CompoundFile.isCompoundFile(data), let file = try? CompoundFile(data: data) {
-                    content = .ole(oleObject(in: Reading(file), storage: file.root))
-                } else {
-                    content = .file(data)
-                }
+                content = fileContent(data, method: method)
             }
             attachments.append(Build.attachment(attachment, content: content))
         }
         return Build.message(properties, recipients: recipients, attachments: attachments)
+    }
+
+    /// An attachment's bytes: a file, or an OLE object when they're a compound file attached as one.
+    static func fileContent(_ data: Data, method: Int?) -> MsgAttachment.Content {
+        if method == 6, CompoundFile.isCompoundFile(data), let file = try? CompoundFile(data: data) {
+            return .ole(oleObject(in: Reading(file), storage: file.root))
+        }
+        return .file(data)
     }
 
     /// Every stream in an OLE object's storage, by path, within the file's bounds.

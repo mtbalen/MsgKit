@@ -52,6 +52,8 @@ enum EML {
     /// The message's content as one MIME part: mixed (body and attachments) around related (HTML and its images)
     /// around alternative (text and HTML), each only when needed.
     static func mime(_ message: MsgMessage, depth: Int) -> Part {
+        var message = message
+        message.attachments = message.attachments.map { $0.loaded() }
         let html = message.htmlBody
         let text = message.body.flatMap { $0.isEmpty ? nil : $0 } ?? (html == nil ? message.textBody ?? "" : nil)
         var bodyParts: [Part] = []
@@ -82,7 +84,7 @@ enum EML {
             guard let file = object.file else { return nil }
             part = leaf("application/octet-stream", file.data)
             name = file.name ?? name
-        case .none:
+        case .none, .deferred:
             return nil
         }
         let disposition = attachment.isInline && attachment.contentID != nil ? "inline" : "attachment"

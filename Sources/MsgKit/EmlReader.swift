@@ -7,16 +7,18 @@ public enum EmlReader {
     public static let maxDepth = 12
     public static let maxAttachments = 1000
 
-    public static func read(_ url: URL) throws -> MsgMessage {
+    /// The message in the file. With `.onDemand`, attachments are decoded only when asked for (their encoded bytes
+    /// stay in the file, mapped).
+    public static func read(_ url: URL, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        return try read(url.pathExtension.lowercased() == "emlx" ? emlxPayload(data) : data)
+        return try read(url.pathExtension.lowercased() == "emlx" ? emlxPayload(data) : data, attachments: attachments)
     }
 
-    public static func read(_ data: Data) throws -> MsgMessage {
+    public static func read(_ data: Data, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
         let (headers, _) = MIME.split(data)
         guard !headers.isEmpty else { throw MsgError.unreadable("not an internet message: no headers") }
         var count = 0
-        return message(data, depth: 0, attachments: &count)
+        return message(data, depth: 0, attachments: &count, onDemand: attachments == .onDemand)
     }
 
     /// Apple Mail's `.emlx`: a line with the message's length, the message, then a property list.
@@ -36,7 +38,7 @@ public enum EmlReader {
         var attachments: [MsgAttachment] = []
     }
 
-    static func message(_ data: Data, depth: Int, attachments count: inout Int) -> MsgMessage {
+    static func message(_ data: Data, depth: Int, attachments count: inout Int, onDemand: Bool = false) -> MsgMessage {
         let (single, body) = MIME.split(data)
         let headerText = MIME.headerString(data.prefix(data.count - body.count))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,7 +83,8 @@ public enum EmlReader {
             .map { MIME.decodeWords(String($0)).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 
         var collected = Collected()
-        walk(headers: single, body: body, into: &collected, related: false, depth: depth, attachments: &count)
+        walk(headers: single, body: body, into: &collected, related: false, depth: depth, attachments: &count,
+             onDemand: onDemand)
         message.body = collected.plain.isEmpty ? nil : collected.plain.joined(separator: "\n\n")
         message.html = collected.html.isEmpty ? nil : collected.html.joined(separator: "\n<hr>\n")
         message.attachments = collected.attachments
@@ -92,7 +95,7 @@ public enum EmlReader {
     /// some and the HTML from the last (the richest); body text split round an attachment (as Apple Mail does it) is
     /// all body. Parts of a multipart/related after its first are the body's inline parts.
     static func walk(headers: [String: String], body: Data, into collected: inout Collected, related: Bool, depth: Int,
-                     attachments count: inout Int) {
+                     attachments count: inout Int, onDemand: Bool = false) {
         let type = headers["content-type"] ?? "text/plain"
         let mediaType = type.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
             ?? "text/plain"
@@ -109,7 +112,7 @@ public enum EmlReader {
                     let (partHeaders, partBody) = MIME.split(part)
                     var version = Collected()
                     walk(headers: partHeaders, body: partBody, into: &version, related: related, depth: depth + 1,
-                         attachments: &count)
+                         attachments: &count, onDemand: onDemand)
                     collected.attachments += version.attachments
                     version.attachments = []
                     versions.append(version)
@@ -121,15 +124,17 @@ public enum EmlReader {
             for (index, part) in parts.enumerated() {
                 let (partHeaders, partBody) = MIME.split(part)
                 walk(headers: partHeaders, body: partBody, into: &collected,
-                     related: mediaType == "multipart/related" && index > 0, depth: depth + 1, attachments: &count)
+                     related: mediaType == "multipart/related" && index > 0, depth: depth + 1, attachments: &count,
+                 onDemand: onDemand)
             }
             return
         }
 
         let isBodyText = (mediaType == "text/plain" || mediaType == "text/html") && !isAttachment
             && (name == nil || disposition.lowercased().hasPrefix("inline"))
-        let decoded = MIME.decodeTransfer(body, headers["content-transfer-encoding"])
+        let encoding = headers["content-transfer-encoding"]
         if isBodyText {
+            let decoded = MIME.decodeTransfer(body, encoding)
             let charset = MIME.parameter("charset", in: type)
             let text = charset == nil && mediaType == "text/html" ? Text.html(decoded, codepage: nil)
                 : MIME.decodeCharset(decoded, charset)
@@ -145,11 +150,16 @@ public enum EmlReader {
         let content: MsgAttachment.Content
         var fileName = name
         if mediaType == "message/rfc822", depth < maxDepth {
-            let inner = message(decoded, depth: depth + 1, attachments: &count)
+            let inner = message(MIME.decodeTransfer(body, encoding), depth: depth + 1, attachments: &count,
+                                onDemand: onDemand)
             if fileName == nil, !inner.subject.isEmpty { fileName = inner.subject }
             content = .message(inner)
+        } else if onDemand {
+            content = .deferred(MsgDeferredContent(size: decodedSize(body.count, encoding)) {
+                .file(MIME.decodeTransfer(body, encoding))
+            })
         } else {
-            content = .file(decoded)
+            content = .file(MIME.decodeTransfer(body, encoding))
         }
         collected.attachments.append(MsgAttachment(
             fileName: fileName, mimeType: mediaType, contentID: contentID,
@@ -159,18 +169,30 @@ public enum EmlReader {
     }
 }
 
+extension EmlReader {
+    /// About how many bytes a part of `length` decodes to: base64 holds 57 in each line of 76 and its line break.
+    static func decodedSize(_ length: Int, _ encoding: String?) -> Int {
+        let encoding = encoding?.trimmingCharacters(in: .whitespaces).lowercased()
+        return encoding == "base64" ? length * 57 / 78 : length
+    }
+}
+
 /// Any message file, by what it holds rather than what it's called: `.msg`, `winmail.dat`, `.emlx` or `.eml`.
 public enum MailReader {
-    public static func read(_ url: URL) throws -> MsgMessage {
+    /// The message in the file. With `.onDemand`, a `.msg`'s or `.eml`'s attachments are read only when asked for
+    /// (`attachment.loaded()`); a `winmail.dat` on its own is read whole.
+    public static func read(_ url: URL, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        if url.pathExtension.lowercased() == "emlx" { return try EmlReader.read(EmlReader.emlxPayload(data)) }
-        return try read(data)
+        if url.pathExtension.lowercased() == "emlx" {
+            return try EmlReader.read(EmlReader.emlxPayload(data), attachments: attachments)
+        }
+        return try read(data, attachments: attachments)
     }
 
-    public static func read(_ data: Data) throws -> MsgMessage {
-        if CompoundFile.isCompoundFile(data) { return try MsgReader.read(data) }
+    public static func read(_ data: Data, attachments: MsgAttachmentLoading = .withMessage) throws -> MsgMessage {
+        if CompoundFile.isCompoundFile(data) { return try MsgReader.read(data, attachments: attachments) }
         if TnefReader.isTNEF(data) { return try TnefReader.read(data) }
         let payload = EmlReader.emlxPayload(data)
-        return try EmlReader.read(payload)
+        return try EmlReader.read(payload, attachments: attachments)
     }
 }
