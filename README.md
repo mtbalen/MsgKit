@@ -35,7 +35,7 @@ Foundation only (no AppKit): macOS 13 or later, iOS 16 or later.
 
 ```swift
 // Package.swift
-.package(url: "https://github.com/mtbalen/MsgKit", from: "0.1.0")
+.package(url: "https://github.com/mtbalen/MsgKit", from: "0.2.0")
 ```
 
 ```swift
