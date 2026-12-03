@@ -21,7 +21,7 @@ public enum MsgReader {
         let reading = Reading(file)
         guard reading.file.children(of: file.root).contains(where: { $0.isStream && $0.name == propertiesStream })
         else { throw MsgError.unreadable("a compound file, but not an Outlook message") }
-        return message(in: reading, storage: 0, headerSize: 32, depth: 0, codepage: nil)
+        return message(in: reading, storage: 0, headerSize: 32, depth: 0, codepage: nil, names: nil)
     }
 
     static let propertiesStream = "__properties_version1.0"
@@ -54,42 +54,124 @@ public enum MsgReader {
 
         /// The properties of the object in a storage whose entries are `children`: fixed ones from its property stream
         /// (after a header of `headerSize` bytes), variable ones from their streams when asked for.
-        func properties(_ children: [CompoundFile.Entry], headerSize: Int, codepage inherited: Int?) -> Properties {
+        func properties(_ children: [CompoundFile.Entry], headerSize: Int, codepage inherited: Int?,
+                        names: [UInt16: MsgNamedProperty] = [:]) -> Properties {
             var streams: [String: CompoundFile.Entry] = [:]
             for entry in children where entry.isStream { streams[entry.name.uppercased()] = entry }
             var properties = Properties()
+            var tags: [(id: UInt16, type: UInt16, value: [UInt8])] = []
             if let entry = streams[MsgReader.propertiesStream.uppercased()], let data = read(entry) {
-                properties.fixed = MsgReader.fixedProperties(data, headerSize: headerSize)
+                tags = MsgReader.propertyTags(data, headerSize: headerSize)
+                for tag in tags where !PropType.isVariable(tag.type) && tag.type & PropType.multiple == 0 {
+                    var value: UInt64 = 0
+                    for (i, byte) in tag.value.enumerated() { value |= UInt64(byte) << (8 * UInt64(i)) }
+                    properties.fixed[tag.id] = value
+                }
             }
-            properties.variable = { [unowned self] id, type in
-                streams[String(format: "__SUBSTG1.0_%04X%04X", id, type)].flatMap(self.read)
+            func stream(_ id: UInt16, _ type: UInt16, _ suffix: String = "") -> Data? {
+                streams[String(format: "__SUBSTG1.0_%04X%04X", id, type) + suffix].flatMap(self.read)
             }
+            properties.variable = { id, type in stream(id, type) }
             properties.codepage = properties.int(PropID.messageCodepage) ?? inherited
+
+            // Named properties are read now, all of them: they're few and small, and the message keeps them.
+            for tag in tags where tag.id >= 0x8000 {
+                guard let name = names[tag.id] else { continue }
+                let base = tag.type & ~PropType.multiple
+                var value: MsgValue?
+                if tag.type & PropType.multiple == 0 {
+                    if PropType.isVariable(base) {
+                        value = stream(tag.id, base).flatMap {
+                            Named.value(type: base, bytes: [UInt8]($0), codepage: properties.codepage)
+                        }
+                    } else {
+                        value = Named.value(type: base, bytes: tag.value, codepage: properties.codepage)
+                    }
+                } else if let packed = stream(tag.id, tag.type) {
+                    let bytes = [UInt8](packed)
+                    var values: [MsgValue] = []
+                    if let size = Named.packedSize(base) {
+                        for start in stride(from: 0, to: bytes.count - size + 1, by: size) {
+                            if let v = Named.value(type: base, bytes: Array(bytes[start..<start + size]),
+                                                   codepage: properties.codepage) { values.append(v) }
+                        }
+                    } else if PropType.isVariable(base) {
+                        // A stream of lengths (4 bytes each for strings, 8 for binary), and a stream for each value.
+                        let count = min(bytes.count / (base == PropType.binary ? 8 : 4), 10_000)
+                        for index in 0..<count {
+                            guard let data = stream(tag.id, tag.type, String(format: "-%08X", index)) else { break }
+                            if let v = Named.value(type: base, bytes: [UInt8](data), codepage: properties.codepage) {
+                                values.append(v)
+                            }
+                        }
+                    }
+                    value = .list(values)
+                }
+                if let value { properties.named[name] = value }
+            }
             return properties
         }
     }
 
-    /// The fixed-size properties in a property stream: after its header, 16 bytes a property (tag, flags, value).
-    static func fixedProperties(_ data: Data, headerSize: Int) -> [UInt16: UInt64] {
+    /// The properties a property stream lists: after its header, 16 bytes a property (tag, flags, and the value's
+    /// eight bytes, which for a variable or multi-valued property are its size).
+    static func propertyTags(_ data: Data, headerSize: Int) -> [(id: UInt16, type: UInt16, value: [UInt8])] {
         let bytes = [UInt8](data)
-        var out: [UInt16: UInt64] = [:]
+        var out: [(id: UInt16, type: UInt16, value: [UInt8])] = []
         var offset = headerSize
         while offset + 16 <= bytes.count {
             let tag = CompoundFile.uint32(bytes, offset)
-            if !PropType.isVariable(UInt16(tag & 0xFFFF)) {
-                var value: UInt64 = 0
-                for i in 0..<8 { value |= UInt64(bytes[offset + 8 + i]) << (8 * UInt64(i)) }
-                out[UInt16(tag >> 16)] = value
-            }
+            out.append((UInt16(tag >> 16), UInt16(tag & 0xFFFF), Array(bytes[offset + 8..<offset + 16])))
             offset += 16
         }
         return out
     }
 
+    static let nameStorage = "__nameid_version1.0"
+
+    /// The file's named properties (MS-OXMSG 2.2.3): ids from 0x8000 to their property sets and names. One map for the
+    /// whole file, attached items included.
+    static func names(in reading: Reading, storage: CompoundFile.Entry) -> [UInt16: MsgNamedProperty] {
+        var streams: [String: CompoundFile.Entry] = [:]
+        for entry in reading.children(of: storage.index) where entry.isStream { streams[entry.name.uppercased()] = entry }
+        func stream(_ name: String) -> [UInt8] { streams[name].flatMap(reading.read).map { [UInt8]($0) } ?? [] }
+        let guids = stream("__SUBSTG1.0_00020102"), entries = stream("__SUBSTG1.0_00030102")
+        let strings = stream("__SUBSTG1.0_00040102")
+        var out: [UInt16: MsgNamedProperty] = [:]
+        for offset in stride(from: 0, to: entries.count - 7, by: 8) {
+            let key = CompoundFile.uint32(entries, offset), info = CompoundFile.uint32(entries, offset + 4)
+            let guidIndex = Int((info >> 1) & 0x7FFF), index = Int(info >> 16)
+            guard index < 0x7FFF else { continue }
+            let set: String
+            switch guidIndex {
+            case 1: set = MsgPropertySet.mapi
+            case 2: set = MsgPropertySet.publicStrings
+            default:
+                let start = (guidIndex - 3) * 16
+                guard start >= 0, start + 16 <= guids.count else { continue }
+                set = CompoundFile.guidString(Array(guids[start..<start + 16]))
+            }
+            let name: MsgNamedProperty.Name
+            if info & 1 == 0 {
+                name = .id(Int(key))
+            } else {
+                let start = Int(key), length = Int(CompoundFile.uint32(strings, start))
+                guard start + 4 + length <= strings.count, length >= 0 else { continue }
+                name = .string(Text.utf16(Data(strings[start + 4..<start + 4 + length])))
+            }
+            out[UInt16(0x8000 + index)] = MsgNamedProperty(set: set, name: name)
+        }
+        return out
+    }
+
     /// The message in `storage`: the file's root (a property header of 32 bytes), or an item attached to one (24).
-    static func message(in reading: Reading, storage: Int, headerSize: Int, depth: Int, codepage: Int?) -> MsgMessage {
+    static func message(in reading: Reading, storage: Int, headerSize: Int, depth: Int, codepage: Int?,
+                        names inherited: [UInt16: MsgNamedProperty]?) -> MsgMessage {
         let top = reading.children(of: storage)
-        let properties = reading.properties(top, headerSize: headerSize, codepage: codepage)
+        // The root holds the map of named properties; attached items use their file's.
+        let names = inherited ?? top.first { $0.isStorage && $0.name.caseInsensitiveCompare(nameStorage) == .orderedSame }
+            .map { Self.names(in: reading, storage: $0) } ?? [:]
+        let properties = reading.properties(top, headerSize: headerSize, codepage: codepage, names: names)
 
         var recipients: [Properties] = []
         for entry in top where entry.isStorage && entry.name.hasPrefix("__recip_version1.0_") {
@@ -110,7 +192,7 @@ public enum MsgReader {
                     content = .ole(oleObject(in: reading, storage: object))
                 } else if depth < maxDepth {
                     content = .message(message(in: reading, storage: object.index, headerSize: 24, depth: depth + 1,
-                                                codepage: properties.codepage))
+                                                codepage: properties.codepage, names: names))
                 }
             } else if let data = attachment.binary(PropID.attachData) {
                 if method == 6, CompoundFile.isCompoundFile(data), let file = try? CompoundFile(data: data) {
@@ -206,6 +288,11 @@ enum Build {
         }
         message.rtf = p.binary(PropID.compressedRTF).flatMap(RTF.decompress)
         message.attachments = attachments
+        message.namedProperties = p.named
+        message.categories = p.named[Named.keywords]?.strings ?? []
+        message.appointment = Named.appointment(p.named, messageClass: message.messageClass)
+        message.task = Named.task(p.named, messageClass: message.messageClass)
+        message.contact = Named.contact(p.named, properties: p, messageClass: message.messageClass)
         return message
     }
 

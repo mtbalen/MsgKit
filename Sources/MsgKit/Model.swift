@@ -181,16 +181,39 @@ public struct MsgMessage: Sendable {
     /// The RTF body, decompressed.
     public var rtf: Data?
     public var attachments: [MsgAttachment] = []
+    /// Its categories ("Disclosure", "Privileged").
+    public var categories: [String] = []
+    /// A meeting's or appointment's details (for meeting requests and calendar items).
+    public var appointment: MsgAppointment?
+    /// A task's details.
+    public var task: MsgTask?
+    /// A contact's details.
+    public var contact: MsgContact?
+    /// Every named property the message has, by set and name: Outlook's own fields beyond those above.
+    public var namedProperties: [MsgNamedProperty: MsgValue] = [:]
 
     public init() {}
 
     /// The internet headers, unfolded, in order: name and value. Empty if there are none.
     public var headers: [(name: String, value: String)] { Headers.parse(transportHeaders ?? "") }
 
-    /// The HTML body: as held, or taken out of an RTF body that wraps it (as Outlook keeps HTML mail it received).
+    /// The HTML body: as held, or taken out of an RTF body that wraps it (as Outlook keeps HTML mail it received), or
+    /// the RTF body's formatting converted to HTML. Nil for a message with only plain text.
     public var htmlBody: String? {
         if let html, !html.isEmpty { return html }
-        return rtf.flatMap(RTF.encapsulatedHTML)
+        return rtf.flatMap(RTF.html)
+    }
+
+    /// The HTML body with its inline images (`cid:` references to attachments) written in as `data:` URLs, so it can be
+    /// shown on its own, in a web view with no access to the message. Images not found are left as they were.
+    public func htmlBodyWithInlineImages() -> String? {
+        guard var html = htmlBody else { return nil }
+        for attachment in attachments {
+            guard let id = attachment.contentID, let data = attachment.data, html.contains("cid:" + id) else { continue }
+            let type = attachment.mimeType ?? MIMEType.guess(attachment.fileName) ?? "application/octet-stream"
+            html = html.replacingOccurrences(of: "cid:" + id, with: "data:\(type);base64,\(data.base64EncodedString())")
+        }
+        return html
     }
 
     /// The body as plain text: as held, or from the RTF body, or from the HTML.

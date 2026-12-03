@@ -142,11 +142,13 @@ enum Prop {
     case int32(UInt16, Int32)
     case bool(UInt16, Bool)
     case time(UInt16, Date)
+    case double(UInt16, Double)
+    case strings(UInt16, [String])
 
     var id: UInt16 {
         switch self {
         case .unicode(let id, _), .string8(let id, _), .binary(let id, _), .int32(let id, _), .bool(let id, _),
-             .time(let id, _): id
+             .time(let id, _), .double(let id, _), .strings(let id, _): id
         }
     }
 
@@ -158,6 +160,8 @@ enum Prop {
         case .int32: 0x0003
         case .bool: 0x000B
         case .time: 0x0040
+        case .double: 0x0005
+        case .strings: 0x101F
         }
     }
 
@@ -170,10 +174,14 @@ enum Prop {
         case .int32(_, let v): le(UInt64(UInt32(bitPattern: v)))
         case .bool(_, let v): le(v ? 1 : 0)
         case .time(_, let date): le(UInt64((date.timeIntervalSince1970 + 11_644_473_600) * 10_000_000))
+        case .double(_, let v): le(v.bitPattern)
+        case .strings(_, let values): values.map { Data(UInt32(($0.utf16.count + 1) * 2).littleEndianBytes) }.reduce(Data(), +)
         }
     }
 
-    var isFixed: Bool { [0x0003, 0x000B, 0x0040].contains(type) }
+    var isFixed: Bool { [0x0003, 0x000B, 0x0040, 0x0005].contains(type) }
+
+    static func utf16z(_ s: String) -> Data { Data(s.utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] } + [0, 0]) }
 
     func le(_ v: UInt64) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
 }
@@ -192,6 +200,12 @@ enum MsgFixture {
             } else {
                 stream += prop.le(UInt64(prop.value.count))
                 nodes.append(.stream(String(format: "__substg1.0_%04X%04X", prop.id, prop.type), prop.value))
+                if case .strings(_, let values) = prop {
+                    for (i, value) in values.enumerated() {
+                        nodes.append(.stream(String(format: "__substg1.0_%04X%04X-%08X", prop.id, prop.type, i),
+                                             Prop.utf16z(value)))
+                    }
+                }
             }
         }
         return [.stream("__properties_version1.0", stream)] + nodes + extra
@@ -211,9 +225,53 @@ enum MsgFixture {
                    extra: [.storage("__substg1.0_3701000D", object(message, headerSize: 24, extra: extra))])
     }
 
+    /// The map of named properties: each id from 0x8000 in order, to a set (a GUID string) and a number or name.
+    static func names(_ names: [(set: String, name: MsgNamedProperty.Name)]) -> Node {
+        var guids: [String] = [], entries = Data(), strings = Data()
+        for (index, entry) in names.enumerated() {
+            let guidIndex: Int
+            switch entry.set {
+            case MsgPropertySet.mapi: guidIndex = 1
+            case MsgPropertySet.publicStrings: guidIndex = 2
+            default:
+                if !guids.contains(entry.set) { guids.append(entry.set) }
+                guidIndex = 3 + guids.firstIndex(of: entry.set)!
+            }
+            switch entry.name {
+            case .id(let id):
+                entries += Data(UInt32(id).littleEndianBytes) + Data(UInt32(index << 16 | guidIndex << 1).littleEndianBytes)
+            case .string(let name):
+                entries += Data(UInt32(strings.count).littleEndianBytes)
+                    + Data(UInt32(index << 16 | guidIndex << 1 | 1).littleEndianBytes)
+                let bytes = Prop.utf16z(name).dropLast(2)
+                strings += Data(UInt32(bytes.count).littleEndianBytes) + bytes + Data(count: (4 - bytes.count % 4) % 4)
+            }
+        }
+        let guidBytes = guids.map(guidData).reduce(Data(), +)
+        return .storage("__nameid_version1.0", [
+            .stream("__substg1.0_00020102", guidBytes), .stream("__substg1.0_00030102", entries),
+            .stream("__substg1.0_00040102", strings),
+        ])
+    }
+
+    /// A GUID string's 16 bytes, the first three groups little-endian.
+    static func guidData(_ guid: String) -> Data {
+        let hex = guid.filter(\.isHexDigit)
+        var bytes = stride(from: 0, to: 32, by: 2).map { i -> UInt8 in
+            let start = hex.index(hex.startIndex, offsetBy: i)
+            return UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)!
+        }
+        bytes[0..<4].reverse(); bytes[4..<6].reverse(); bytes[6..<8].reverse()
+        return Data(bytes)
+    }
+
     static func msg(_ props: [Prop], extra: [Node] = []) -> Data {
         CFBWriter.write(object(props, headerSize: 32, extra: extra))
     }
+}
+
+extension FixedWidthInteger {
+    var littleEndianBytes: [UInt8] { withUnsafeBytes(of: littleEndian) { Array($0) } }
 }
 
 enum TnefFixture {

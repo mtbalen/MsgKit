@@ -1,7 +1,8 @@
 # MsgKit
 
-Outlook's `.msg` files and `winmail.dat` (TNEF) read in Swift, with no outside libraries: the compound file, the MAPI
-properties, compressed RTF, attached messages and OLE objects. DocxKit's sibling.
+Email files read in Swift, with no outside libraries: Outlook's `.msg` and `winmail.dat` (TNEF), and internet
+messages (`.eml`, Apple Mail's `.emlx`), all into one `MsgMessage`. The compound file, MAPI properties (named ones
+too), compressed RTF, MIME, attached messages and OLE objects. DocxKit's sibling.
 
 - **Reads** the subject, the sender and whom it was sent for, recipients by type (To, Cc, Bcc), with their internet
   (SMTP) addresses even when Outlook kept Exchange ones (from the SMTP properties, or the message's own headers by
@@ -10,10 +11,19 @@ properties, compressed RTF, attached messages and OLE objects. DocxKit's sibling
 - **Attachments**: files with their names, types and content ids (inline images marked as such), attached Outlook
   items read as messages in turn, OLE objects with their streams and the file packaged inside, and links (attachments
   by reference) listed without bytes.
-- **TNEF**: `winmail.dat` read on its own (`TnefReader`) or found attached to a message (`attachment.tnef`), into the
-  same `MsgMessage`.
-- **RTF bodies**: decompressed, the HTML Outlook wraps in RTF taken out again, or the text of a plain RTF body.
-  `message.htmlBody` and `message.textBody` give the best of what's there.
+- **Meetings, tasks, contacts and categories**, from Outlook's named properties: a meeting's start, end, location,
+  whether it's all day or recurs; a task's dates, status and progress; a contact's names, company, emails, phones
+  and addresses. Every named property is there too, by set and name (`message.namedProperties`).
+- **TNEF**: `winmail.dat` read on its own (`TnefReader`) or found attached to a message (`attachment.tnef`), a `.msg`
+  or an `.eml` alike.
+- **`.eml` and `.emlx`** (`EmlReader`): addresses, dates, ids, importance and keywords from the headers; text and
+  HTML bodies from multipart/alternative; inline images from multipart/related; attachments with RFC 2231 names;
+  forwarded messages read in turn. Base64, quoted-printable and charsets read as mail really has them.
+  `MailReader.read(url)` reads any of the formats, by what the file holds.
+- **RTF bodies**: decompressed, the HTML Outlook wraps in RTF taken out again, or a plain RTF body's formatting
+  converted to HTML (paragraphs, alignment, bold, italic, underline, colours, links, tables).
+  `message.htmlBody` and `message.textBody` give the best of what's there, and `htmlBodyWithInlineImages()` writes
+  inline images in as `data:` URLs, for showing a message in a web view on its own.
 - **Exports** a message as a standard `.eml` (`message.emlData()`): text and HTML as alternatives, inline images beside
   the HTML, attachments after, attached messages as `message/rfc822`.
 - **Opens compound files** in general (`CompoundFile`): streams by path, so old `.doc`, `.xls` and `.ppt` files can be
@@ -31,7 +41,7 @@ Foundation only (no AppKit): macOS 13 or later, iOS 16 or later.
 ```swift
 import MsgKit
 
-let message = try MsgReader.read(url)
+let message = try MailReader.read(url)   // .msg, winmail.dat, .eml or .emlx
 print(message.subject, message.sender?.formatted ?? "", message.sentDate ?? "")
 for recipient in message.recipients where recipient.kind == .to {
     print(recipient.address.name, recipient.address.email ?? "(Exchange only)")
@@ -50,6 +60,10 @@ for attachment in message.visibleAttachments {
 
 try message.emlData().write(to: emlURL)
 
+if let meeting = message.appointment {
+    print(meeting.start ?? "", meeting.location ?? "", message.recipients.count, "attendees")
+}
+
 let winmail = try TnefReader.read(winmailURL)
 ```
 
@@ -61,12 +75,14 @@ A `.msg` comes from anywhere, so the compound file is read with care. Every chai
 the file has, every tree is walked once without recursion, and each entry belongs to one storage, so a file whose
 chains loop or whose storages share their trees is read in proportion to its size. All that's read from one file is
 held to twice its size, attachments to 1,000, and items attached to items to 10 levels. TNEF lengths and counts are
-checked against what's left, and RTF is tokenized without recursion. The tests include files damaged at random.
+checked against what's left, MIME nesting stops at 12 levels, and RTF is tokenized without recursion. Links in RTF
+become links only for web and mail addresses. The tests include files of each kind damaged at random.
 
-## Not in 0.1
+## Not yet
 
-Writing `.msg`; `.pst` and `.ost`; `.olm`; named properties (`__nameid_version1.0`); the content of old Office documents
-(only their container); reading `.eml`.
+Writing `.msg`; `.pst` and `.ost`; `.olm`; the content of old Office documents (only their container); recurrence
+patterns decoded from their binary form (Outlook's description is given); fonts and sizes in RTF converted to HTML;
+named properties of attachments and recipients.
 
 ## Tests
 

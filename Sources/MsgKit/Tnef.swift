@@ -68,10 +68,12 @@ public enum TnefReader {
     struct PropertyList {
         var fixed: [UInt16: UInt64] = [:]
         var variable: [UInt32: Data] = [:]
+        var named: [MsgNamedProperty: MsgValue] = [:]
 
         mutating func merge(_ other: PropertyList) {
             fixed.merge(other.fixed) { $1 }
             variable.merge(other.variable) { $1 }
+            named.merge(other.named) { $1 }
         }
 
         func properties(codepage: Int?) -> Properties {
@@ -80,12 +82,14 @@ public enum TnefReader {
             let variable = self.variable
             properties.variable = { id, type in variable[UInt32(id) << 16 | UInt32(type)] }
             properties.codepage = properties.int(PropID.messageCodepage) ?? codepage
+            properties.named = named
             return properties
         }
     }
 
     /// A list of MAPI properties: a count, then each property's type, id (and name, for a named one) and value or
-    /// values. Named properties are skipped: their ids are the file's own. Reading stops at a type it doesn't know.
+    /// values. Named properties are kept by their set and name (their ids are the file's own). Reading stops at a type it
+    /// doesn't know.
     static func propertyList(_ reader: inout Bytes) -> PropertyList {
         var list = PropertyList()
         let count = Int(reader.u32())
@@ -93,15 +97,20 @@ public enum TnefReader {
         while read < count, reader.left >= 4, !reader.overrun {
             read += 1
             let type = reader.u16(), id = reader.u16()
+            var key: MsgNamedProperty?
             if id >= 0x8000 {
-                reader.skip(16)                               // the property set's GUID
+                let set = CompoundFile.guidString(reader.take(16))
                 if reader.u32() == 0 {
-                    reader.skip(4)                            // a number
+                    key = MsgNamedProperty(set: set, id: Int(reader.u32()))
                 } else {
                     let length = Int(reader.u32())
-                    reader.skip(padded(length))               // a name, in UTF-16
+                    guard length >= 0, length <= reader.left else { return list }
+                    let name = reader.take(length)
+                    reader.skip(padded(length) - length)
+                    key = MsgNamedProperty(set: set, name: Text.utf16(Data(name)))
                 }
             }
+            var namedValues: [MsgValue] = []
             let base = type & ~PropType.multiple, multiple = type & PropType.multiple != 0
             let values = multiple || PropType.isVariable(base) ? Int(reader.u32()) : 1
             guard values >= 0, values <= reader.left / 4 + 1 else { return list }
@@ -112,6 +121,7 @@ public enum TnefReader {
                     let value = reader.take(length)
                     reader.skip(padded(length) - length)
                     if index == 0, !multiple, id < 0x8000 { list.variable[UInt32(id) << 16 | UInt32(base)] = Data(value) }
+                    if key != nil, let v = Named.value(type: base, bytes: value, codepage: nil) { namedValues.append(v) }
                 } else {
                     guard let size = fixedSize(base) else { return list }
                     let value = reader.take(size)
@@ -120,7 +130,11 @@ public enum TnefReader {
                         for (i, byte) in value.prefix(8).enumerated() { number |= UInt64(byte) << (8 * UInt64(i)) }
                         list.fixed[id] = number
                     }
+                    if key != nil, let v = Named.value(type: base, bytes: value, codepage: nil) { namedValues.append(v) }
                 }
+            }
+            if let key {
+                if multiple { list.named[key] = .list(namedValues) } else if let first = namedValues.first { list.named[key] = first }
             }
         }
         return list
@@ -243,7 +257,12 @@ public enum TnefReader {
                                    attachments: built)
         if result.subject.isEmpty { result.subject = text(subject) ?? "" }
         if result.body == nil { result.body = text(body) }
-        if result.messageClass == nil { result.messageClass = text(messageClass) }
+        if result.messageClass == nil, let kind = text(messageClass) {
+            result.messageClass = kind
+            result.appointment = Named.appointment(properties.named, messageClass: kind)
+            result.task = Named.task(properties.named, messageClass: kind)
+            result.contact = Named.contact(properties.named, properties: properties, messageClass: kind)
+        }
         if result.sentDate == nil { result.sentDate = sent }
         if result.receivedDate == nil { result.receivedDate = received }
         return result

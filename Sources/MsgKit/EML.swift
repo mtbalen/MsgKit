@@ -40,6 +40,9 @@ enum EML {
         if let importance = message.importance, importance != 1 {
             headers.append(("Importance", importance == 2 ? "high" : "low"))
         }
+        if !message.categories.isEmpty {
+            headers.append(("Keywords", message.categories.map(encodedWord).joined(separator: ", ")))
+        }
         headers.append(("MIME-Version", "1.0"))
 
         let body = mime(message, depth: depth)

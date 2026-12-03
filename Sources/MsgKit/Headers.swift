@@ -52,7 +52,7 @@ enum Headers {
                 if name.hasPrefix("\""), name.hasSuffix("\""), name.count >= 2 {
                     name = String(name.dropFirst().dropLast()).replacingOccurrences(of: "\\\"", with: "\"")
                 }
-                return (EncodedWords.decode(name), email)
+                return (MIME.decodeWords(name), email)
             }
             return part.contains("@") ? ("", part) : nil
         }
@@ -72,50 +72,5 @@ enum Headers {
             if let date = formatter.date(from: text) { return date }
         }
         return nil
-    }
-}
-
-/// RFC 2047 encoded words (`=?utf-8?B?...?=`), as names in headers use them.
-enum EncodedWords {
-    static func decode(_ text: String) -> String {
-        guard text.contains("=?") else { return text }
-        let pattern = try! NSRegularExpression(pattern: "=\\?([^?]+)\\?([BbQq])\\?([^?]*)\\?=(\\s+(?==\\?))?")
-        var out = ""
-        var last = text.startIndex
-        for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            guard let whole = Range(match.range, in: text), let charsetRange = Range(match.range(at: 1), in: text),
-                  let kindRange = Range(match.range(at: 2), in: text), let payloadRange = Range(match.range(at: 3), in: text)
-            else { continue }
-            out += text[last..<whole.lowerBound]
-            let charset = String(text[charsetRange].split(separator: "*").first ?? "")   // RFC 2231's language
-            let payload = String(text[payloadRange])
-            let bytes: Data? = text[kindRange].uppercased() == "B"
-                ? Data(base64Encoded: payload.padding(toLength: (payload.count + 3) / 4 * 4, withPad: "=", startingAt: 0))
-                : quotedPrintable(payload.replacingOccurrences(of: "_", with: " "))
-            if let bytes, let encoding = Text.encoding(ofCharset: charset), let decoded = String(data: bytes, encoding: encoding) {
-                out += decoded
-            } else {
-                out += text[whole]
-            }
-            last = whole.upperBound
-        }
-        return out + text[last...]
-    }
-
-    static func quotedPrintable(_ text: String) -> Data {
-        var out = Data()
-        let bytes = Array(text.utf8)
-        var i = 0
-        while i < bytes.count {
-            if bytes[i] == UInt8(ascii: "="), i + 2 < bytes.count,
-               let byte = UInt8(String(decoding: bytes[i + 1...i + 2], as: UTF8.self), radix: 16) {
-                out.append(byte)
-                i += 3
-            } else {
-                out.append(bytes[i])
-                i += 1
-            }
-        }
-        return out
     }
 }

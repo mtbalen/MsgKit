@@ -131,6 +131,23 @@ struct HostileTests {
     @Test func deeplyNestedRTFUsesNoStack() {
         let rtf = "{\\rtf1 " + String(repeating: "{", count: 200_000) + "x" + String(repeating: "}", count: 200_000) + "}"
         #expect(RTF.text(Data(rtf.utf8)) == "x")
+        #expect(RTF.html(Data(rtf.utf8))?.contains("<p>x</p>") == true)
+    }
+
+    /// Multiparts and attached messages nested far past any real mail's depth: followed only so far.
+    @Test func deeplyNestedEmlStops() throws {
+        var lines: [String] = ["Subject: deep"]
+        for i in 0..<5_000 { lines += ["Content-Type: multipart/mixed; boundary=\"b\(i)\"", "", "--b\(i)"] }
+        lines += ["Content-Type: text/plain", "", "bottom"]
+        let started = Date()
+        _ = try EmlReader.read(Data(lines.joined(separator: "\r\n").utf8))
+        var nested = "Subject: inner\r\n\r\nbody"
+        for _ in 0..<200 { nested = "Subject: x\r\nContent-Type: message/rfc822\r\n\r\n" + nested }
+        var message: MsgMessage? = try EmlReader.read(Data(nested.utf8))
+        var levels = 0
+        while let next = message?.attachments.first?.message { message = next; levels += 1 }
+        #expect(levels == EmlReader.maxDepth)
+        #expect(Date().timeIntervalSince(started) < 10)
     }
 
     /// Random damage to good files: each read finishes, whatever it makes of them. Seeded, so a failure repeats.
@@ -161,6 +178,31 @@ struct HostileTests {
                 _ = message.emlData()
                 _ = message.attachments.map(\.tnef)
             }
+        }
+        let eml = [UInt8](EmlReaderTests.sample)
+        for _ in 0..<600 {
+            var bytes = eml
+            for _ in 0..<Int.random(in: 1...20, using: &rng) {
+                bytes[Int.random(in: 0..<bytes.count, using: &rng)] = [0x0A, 0x2D, 0x3D, 0x22, 0x3B, 0x00,
+                                                                        UInt8.random(in: 0...255, using: &rng)]
+                    .randomElement(using: &rng)!
+            }
+            if let message = try? MailReader.read(Data(bytes)) {
+                _ = message.htmlBodyWithInlineImages()
+                _ = message.emlData()
+                _ = message.attachments.map(\.tnef)
+            }
+        }
+        let rtf = [UInt8](#"{\rtf1\ansi{\colortbl;\red1\green2\blue3;}\b x\cf1 y{\field{\*\fldinst HYPERLINK "http://a"}{\fldrslt z}}\trowd\intbl a\cell\row\u8216?\'e9\par}"#.utf8)
+        for _ in 0..<600 {
+            var bytes = rtf
+            for _ in 0..<Int.random(in: 1...8, using: &rng) {
+                bytes[Int.random(in: 0..<bytes.count, using: &rng)] = [0x7B, 0x7D, 0x5C, 0x27, 0x2A, 0x30,
+                                                                        UInt8.random(in: 0...255, using: &rng)]
+                    .randomElement(using: &rng)!
+            }
+            _ = RTF.html(Data(bytes))
+            _ = RTF.text(Data(bytes))
         }
         let winmail = [UInt8](TnefTests.winmail())
         for _ in 0..<600 {

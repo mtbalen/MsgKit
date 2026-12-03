@@ -19,7 +19,11 @@ enum PropID {
                attachContentLocation: UInt16 = 0x3713, attachFlags: UInt16 = 0x3714,
                smtpAddress: UInt16 = 0x39FE, internetCodepage: UInt16 = 0x3FDE, messageCodepage: UInt16 = 0x3FFD,
                senderSMTPAddress: UInt16 = 0x5D01, sentRepresentingSMTPAddress: UInt16 = 0x5D02,
-               recipientDisplayName: UInt16 = 0x5FF6, attachmentHidden: UInt16 = 0x7FFE
+               recipientDisplayName: UInt16 = 0x5FF6, attachmentHidden: UInt16 = 0x7FFE,
+               givenName: UInt16 = 0x3A06, businessPhone: UInt16 = 0x3A08, homePhone: UInt16 = 0x3A09,
+               surname: UInt16 = 0x3A11, companyName: UInt16 = 0x3A16, jobTitle: UInt16 = 0x3A17,
+               department: UInt16 = 0x3A18, mobilePhone: UInt16 = 0x3A1C, otherPhone: UInt16 = 0x3A1F,
+               businessFax: UInt16 = 0x3A24, assistantPhone: UInt16 = 0x3A2E, middleName: UInt16 = 0x3A44
 }
 
 /// MAPI property types (MS-OXCDATA 2.11.1).
@@ -42,6 +46,8 @@ struct Properties {
     var variable: (UInt16, UInt16) -> Data? = { _, _ in nil }
     /// The codepage of 8-bit strings (PR_MESSAGE_CODEPAGE), or nil for Windows-1252.
     var codepage: Int?
+    /// Named properties' values (ids 0x8000 and up, resolved to their names).
+    var named: [MsgNamedProperty: MsgValue] = [:]
 
     func data(_ id: UInt16, _ type: UInt16) -> Data? { variable(id, type) }
 
