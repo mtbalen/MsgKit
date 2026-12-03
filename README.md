@@ -34,11 +34,14 @@ too), compressed RTF, MIME, attached messages and OLE objects. DocxKit's sibling
 
 Foundation only (no AppKit): macOS 13 or later, iOS 16 or later.
 
+`docs/Example.msg` is a message to try it on: a meeting request with an inline image, a file, a forwarded email and a
+`winmail.dat` inside it. The tests make it and check that the copy in `docs` is what they make.
+
 ## Using it
 
 ```swift
 // Package.swift
-.package(url: "https://github.com/mtbalen/MsgKit", from: "0.2.0")
+.package(url: "https://github.com/mtbalen/MsgKit", from: "0.3.0")
 ```
 
 ```swift
@@ -87,7 +90,22 @@ loop or whose storages share their trees is read in proportion to its size. All 
 twice its size (an attachment left in the file and read later, the same on its own), attachments to 1,000, and
 items attached to items to 10 levels. TNEF lengths and counts are checked against what's left, MIME nesting stops at 12
 levels, and RTF is tokenized without recursion. Links in RTF become links only for web and mail addresses. The tests
-include files of each kind damaged at random.
+include files of each kind damaged at random. Every public type is `Sendable` and the package builds in Swift 6's
+language mode, so reading is safe off the main thread, in a `Task`, and an `.onDemand` message can be handed to another
+thread and its attachments loaded there.
+
+## Notes on Outlook's formats
+
+- Outlook often keeps only an Exchange address (`/O=EXCHANGELABS/...`) where a reader wants an email address. The
+  SMTP properties are tried first; failing them, the message's own internet headers, matched by name. When a message
+  was sent on someone's behalf, the From header names them, not the sender, so the sender is found there only by name.
+- Outlook keeps most HTML mail as RTF wrapping HTML (`\fromhtml1`): the HTML is in `\*\htmltag` groups, and what's
+  marked `\htmlrtf` is RTF's own rendering of it, left out. Taking the HTML back out gives what was sent, not a
+  conversion of a conversion. Only RTF that never was HTML is converted.
+- A compound file is a file system in a file, and nothing in the format stops two streams sharing sectors or two
+  storages sharing entries. So one budget (twice the file's size) covers everything read from a file, the message and
+  every attachment loaded later from it, each stream counted once, and each directory entry is listed once in the
+  whole file. Without that, a few kilobytes pointing at themselves could be read as gigabytes.
 
 ## Not yet
 
@@ -102,7 +120,7 @@ swift test
 ```
 
 The tests make their messages in code (`Tests/MsgKitTests/Fixtures.swift`, a small compound file writer), plus one real
-message from MSGReader (see `THIRD_PARTY_NOTICES.md`). Swift Testing, not XCTest.
+message from MSGReader (see `THIRD_PARTY_NOTICES.md`) and `docs/Example.msg`. Swift Testing, not XCTest.
 
 ## Licence
 
