@@ -18,7 +18,7 @@ struct EmlReaderTests {
         "Message-ID: <m1@example.com>",
         "In-Reply-To: <m0@example.com>",
         "Importance: high",
-        "Keywords: Disclosure, Privileged",
+        "Keywords: Travel, Follow up",
         "MIME-Version: 1.0",
         "Content-Type: multipart/mixed; boundary=\"outer\"",
         "",
@@ -80,7 +80,7 @@ struct EmlReaderTests {
         #expect(message.messageID == "<m1@example.com>")
         #expect(message.inReplyTo == "<m0@example.com>")
         #expect(message.importance == 2)
-        #expect(message.categories == ["Disclosure", "Privileged"])
+        #expect(message.categories == ["Travel", "Follow up"])
         #expect(message.body == "Café plan attached.")
         #expect(message.html == "<p>Café plan <img src=\"cid:logo@x\"></p>")
 
@@ -194,10 +194,10 @@ struct NamedPropertyTests {
         let names = MsgFixture.names([(MsgPropertySet.appointment, .id(0x8208))])
         let message = try MsgReader.read(MsgFixture.msg([], extra: [
             MsgFixture.embedded(0, [], message: [.unicode(PropID.messageClass, "IPM.Appointment"),
-                                                 .unicode(0x8000, "Chambers")]),
+                                                 .unicode(0x8000, "Meeting room")]),
             names,
         ]))
-        #expect(message.attachments.first?.message?.appointment?.location == "Chambers")
+        #expect(message.attachments.first?.message?.appointment?.location == "Meeting room")
     }
 
     @Test func tnefNamedProperties() throws {
@@ -205,7 +205,7 @@ struct NamedPropertyTests {
         // PidLidLocation, by number, in the appointment set.
         list += Data([0x1F, 0x00, 0x00, 0x80]) + MsgFixture.guidData(MsgPropertySet.appointment)
         list += TnefFixture.le32(0) + TnefFixture.le32(0x8208)
-        let location = Prop.utf16z("Chambers")
+        let location = Prop.utf16z("Meeting room")
         list += TnefFixture.le32(1) + TnefFixture.le32(UInt32(location.count)) + location
         list += Data(count: (4 - location.count % 4) % 4)
         // Keywords, by name, multi-valued.
@@ -221,7 +221,7 @@ struct NamedPropertyTests {
             TnefFixture.attribute(level: 1, id: 0x8008, type: 0x0007, Data("IPM.Appointment\0".utf8)),
             TnefFixture.attribute(level: 1, id: 0x9003, list),
         ]))
-        #expect(message.appointment?.location == "Chambers")
+        #expect(message.appointment?.location == "Meeting room")
         #expect(message.categories == ["A", "B"])
     }
 }

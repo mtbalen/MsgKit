@@ -236,7 +236,7 @@ public struct MsgMessage: Sendable {
     /// The RTF body, decompressed.
     public var rtf: Data?
     public var attachments: [MsgAttachment] = []
-    /// Its categories ("Disclosure", "Privileged").
+    /// Its categories ("Travel", "Follow up").
     public var categories: [String] = []
     /// A meeting's or appointment's details (for meeting requests and calendar items).
     public var appointment: MsgAppointment?
