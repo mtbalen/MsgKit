@@ -1,13 +1,8 @@
+import CfbKit
 import Foundation
 
-/// A file MsgKit can't read, with the reason in plain words.
-public enum MsgError: Error, CustomStringConvertible, Equatable {
-    case unreadable(String)
-
-    public var description: String {
-        switch self { case .unreadable(let reason): reason }
-    }
-}
+/// A file MsgKit cannot read, with the reason in plain words.
+public typealias MsgError = CfbKit.CompoundFileError
 
 /// Someone a message is from or to.
 public struct MsgAddress: Sendable, Hashable {
