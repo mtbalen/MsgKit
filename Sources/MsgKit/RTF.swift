@@ -1,3 +1,4 @@
+@_spi(MsgKit) import CfbKit
 import Foundation
 
 /// Outlook's RTF bodies: decompressing them (MS-OXRTFCP), taking out the HTML some of them wrap (MS-OXRTFEX), turning

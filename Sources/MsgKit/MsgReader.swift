@@ -1,3 +1,4 @@
+@_spi(MsgKit) import CfbKit
 import Foundation
 
 /// Reads Outlook's `.msg` (MS-OXMSG): a compound file whose storages are the message, its recipients and its

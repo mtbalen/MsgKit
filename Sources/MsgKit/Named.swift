@@ -1,3 +1,4 @@
+@_spi(MsgKit) import CfbKit
 import Foundation
 
 /// A MAPI property's value, as read.

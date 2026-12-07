@@ -1,3 +1,4 @@
+@_spi(MsgKit) import CfbKit
 import Foundation
 
 /// Reads TNEF (MS-OXTNEF), the `winmail.dat` Outlook and Exchange send in place of a message's own attachments: a

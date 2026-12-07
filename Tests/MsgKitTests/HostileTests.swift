@@ -1,3 +1,4 @@
+@_spi(MsgKit) import CfbKit
 import Foundation
 import Testing
 @testable import MsgKit

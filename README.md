@@ -34,10 +34,8 @@ too), compressed RTF, MIME, attached messages and OLE objects. DocxKit's sibling
 
 Foundation only (no AppKit): macOS 13 or later, iOS 16 or later.
 
-The package also provides the `CfbKit` library for readers that only need the compound-file
-container. A SwiftPM target can depend on `.product(name: "CfbKit", package: "MsgKit")`
-and use `import CfbKit` to access `CompoundFile`. Existing MsgKit clients can continue to
-use `CompoundFile` through `import MsgKit`.
+MsgKit uses the [CfbKit](https://github.com/mtbalen/CfbKit) library for compound-file streams.
+Existing clients can continue to import MsgKit and use its `CompoundFile` type.
 
 `docs/Example.msg` is a message to try it on: a meeting request with an inline image, a file, a forwarded email and a
 `winmail.dat` inside it. The tests make it and check that the copy in `docs` is what they make.
