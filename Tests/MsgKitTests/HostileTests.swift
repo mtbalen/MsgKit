@@ -48,6 +48,11 @@ struct HostileTests {
     }
 
     /// A DIFAT sector that lists FAT sector 0 over and over and points at itself as the next: each sector once.
+    @Test func codepageTooLargeForWindowsIsReadAsWindows1252() {
+        #expect(Text.encoding(ofCodepage: Int(UInt32.max) + 1) == nil)
+        #expect(Text.decode(Data("caf\u{E9}".utf8.dropLast(2) + [0xE9]), codepage: 1 << 40) == "caf\u{E9}")
+    }
+
     @Test func cyclicDIFATStaysTheSizeOfTheFile() throws {
         let difat = Self.sector(Array(repeating: 0, count: 127) + [0])
         let directory = Self.entry("Root Entry", type: 5) + [UInt8](repeating: 0, count: 384)

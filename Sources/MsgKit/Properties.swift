@@ -94,7 +94,8 @@ enum Text {
     static func encoding(ofCodepage codepage: Int?) -> String.Encoding? {
         guard let codepage, codepage > 0, codepage != 28591 else { return .windowsCP1252 }
         if codepage == 65001 { return .utf8 }
-        let cf = CFStringConvertWindowsCodepageToEncoding(UInt32(codepage))
+        guard let cp = UInt32(exactly: codepage) else { return nil }
+        let cf = CFStringConvertWindowsCodepageToEncoding(cp)
         guard cf != kCFStringEncodingInvalidId else { return nil }
         return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
     }
